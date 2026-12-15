@@ -36,6 +36,8 @@ use Sentry\EventHint;
 use Sentry\ExceptionDataBag;
 use Sentry\ExceptionMechanism;
 use Sentry\Frame;
+use Sentry\Integration\ErrorListenerIntegration;
+use Sentry\Integration\ExceptionListenerIntegration;
 use Sentry\Options;
 use Sentry\SentrySdk;
 use Sentry\Severity;
@@ -79,6 +81,9 @@ class SentryClient
     protected array $unknownErrorLevels = [];
     protected array $sdkOptions = [];
     protected array $redactedTypes = [];
+    protected string $deduplicateThrowables = 'none';
+    protected bool $captureUncaughtExceptions = true;
+    protected bool $capturePhpErrors = true;
     protected ?RepresentationSerializer $representationSerializer = null;
     protected ?StacktraceBuilder $stacktraceBuilder = null;
     private bool $eventPassedFilters = false;
@@ -146,6 +151,15 @@ class SentryClient
         }
         $this->sdkOptions = $this->validateSdkOptions($settings['sdkOptions'] ?? []);
         $this->redactedTypes = array_keys(array_filter($settings['redaction']['types'] ?? []));
+        $this->deduplicateThrowables = $settings['capture']['deduplicateThrowables'] ?? 'none';
+        if (!in_array($this->deduplicateThrowables, ['none', 'same', 'previous'], true)) {
+            throw new InvalidConfigurationException(
+                sprintf('Flownative.Sentry.capture.deduplicateThrowables must be one of "none", "same" or "previous", got "%s"', $this->deduplicateThrowables),
+                1797328871
+            );
+        }
+        $this->captureUncaughtExceptions = (bool)($settings['captureUncaughtExceptions'] ?? true);
+        $this->capturePhpErrors = (bool)($settings['capturePhpErrors'] ?? true);
     }
 
     public function initializeObject(): void
@@ -177,6 +191,17 @@ class SentryClient
             $inAppExclude = array_unique(array_merge($inAppExclude, (array)$this->sdkOptions['in_app_exclude']));
         }
 
+        $captureLedger = $this->deduplicateThrowables === 'none' ? null : new CaptureLedger($this->deduplicateThrowables === 'previous');
+
+        $excludedIntegrationClassNames = [];
+        if (!$this->captureUncaughtExceptions) {
+            $excludedIntegrationClassNames[] = ExceptionListenerIntegration::class;
+        }
+        if (!$this->capturePhpErrors) {
+            $excludedIntegrationClassNames[] = ErrorListenerIntegration::class;
+        }
+        $integrationOptions = $excludedIntegrationClassNames === [] ? [] : ['integrations' => IntegrationFilter::excluding($excludedIntegrationClassNames)];
+
         \Sentry\init([
             'dsn' => $this->dsn,
             'environment' => $this->environment,
@@ -187,17 +212,21 @@ class SentryClient
             'in_app_exclude' => $inAppExclude,
             'attach_stacktrace' => true,
             'error_types' => $this->errorLevel,
-            'before_send' => function (Event $event, ?EventHint $hint): ?Event {
-                $hasThrowableAndShouldSkip = $hint?->exception && $this->shouldExcludeException($hint->exception);
+            'before_send' => function (Event $event, ?EventHint $hint) use ($captureLedger): ?Event {
+                $hasThrowableAndShouldSkip = $hint?->exception && ($this->shouldExcludeException($hint->exception) || $captureLedger?->hasBeenCaptured($hint->exception));
                 if ($hasThrowableAndShouldSkip) {
                     return null;
                 }
                 $this->eventPassedFilters = true;
 
-                return $this->representationSerializer->redactEvent($event);
+                $event = $this->representationSerializer->redactEvent($event);
+                if ($hint?->exception) {
+                    $captureLedger?->remember($hint->exception);
+                }
+                return $event;
             },
             'before_send_transaction' => fn (Event $event): Event => $this->representationSerializer->redactEvent($event),
-        ] + $this->sdkOptions);
+        ] + $integrationOptions + $this->sdkOptions);
 
         $client = SentrySdk::getCurrentHub()->getClient();
         if (!$client) {
@@ -317,12 +346,13 @@ class SentryClient
 
         $event = Event::createEvent();
         $this->addThrowableToEvent($throwable, $event);
+        $eventHint = EventHint::fromArray(['exception' => $throwable]);
 
         $sentryEventId = null;
         $this->eventPassedFilters = false;
-        SentrySdk::getCurrentHub()->withScope(function (Scope $scope) use ($event, $extraData, $tags, &$sentryEventId): void {
+        SentrySdk::getCurrentHub()->withScope(function (Scope $scope) use ($event, $eventHint, $extraData, $tags, &$sentryEventId): void {
             $this->applyCaptureScope($scope, $extraData, $tags);
-            $sentryEventId = SentrySdk::getCurrentHub()->captureEvent($event);
+            $sentryEventId = SentrySdk::getCurrentHub()->captureEvent($event, $eventHint);
         });
 
         // Without an ID, an event the SDK did not filter or sample away was not delivered.
