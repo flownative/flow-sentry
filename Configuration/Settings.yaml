@@ -30,6 +30,24 @@ Flownative:
       excludeExceptionMessagePatterns: []
       excludeExceptionCodes: []
       excludeExceptionFilePathPrefixesByErrorLevel: []
+      # Skip a throwable which was already captured in this process: 'none'
+      # (default) never, 'same' if it was captured itself or as the previous of
+      # another one, 'previous' also if a captured throwable is in its own
+      # getPrevious() chain.
+      deduplicateThrowables: 'none'
+
+    # Register the SDK's listener for uncaught exceptions. Flow's exception
+    # handler already passes them to this package, with more context, so the
+    # listener adds a second event for the same exception. Exceptions whose
+    # renderingGroup sets logException: false (404 and 410 by default) are not
+    # captured at all without the listener.
+    captureUncaughtExceptions: true
+
+    # Register the SDK's listener for PHP errors. Errors which Flow turns into
+    # exceptions (exceptionalErrors) are otherwise reported twice. Without the
+    # listener, warnings and notices create no events, and errorLevel only
+    # selects which fatal errors are captured at shutdown.
+    capturePhpErrors: true
 
 Neos:
   Flow:

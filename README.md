@@ -249,6 +249,48 @@ disabled when doing this, depending on your configuration. Sentry provides
 a monolog integration for that purpose, see `Sentry\Monolog\BreadcrumbHandler`
 and https://docs.sentry.io/platforms/php/integrations/monolog/. 
 
+## Duplicate events
+
+A Flow application has two ways into Sentry: the listeners the Sentry SDK
+registers for uncaught exceptions and PHP errors, and Flow's exception
+handling, which passes throwables to this package. One incident can therefore
+produce two events, the one of the SDK with less context. Three settings
+prevent that:
+
+```yaml
+Flownative:
+  Sentry:
+    captureUncaughtExceptions: false
+    capturePhpErrors: false
+    capture:
+      deduplicateThrowables: 'same'
+```
+
+- `captureUncaughtExceptions: false` removes the SDK's listener for uncaught
+  exceptions, so they are captured once, through Flow. Exceptions whose
+  rendering group sets `logException: false` (404 and 410 by default) are then
+  not captured at all.
+- `capturePhpErrors: false` removes the SDK's listener for PHP errors, so errors
+  which Flow turns into exceptions (`exceptionalErrors`) are captured once, as
+  exceptions. Warnings and notices then create no events of their own, and
+  `errorLevel` only selects which fatal errors are captured at shutdown.
+  `capture_silenced_errors` has no effect without this listener.
+- `capture.deduplicateThrowables` skips a throwable which was already captured
+  in the same process. With `same`, that is a throwable which was captured
+  itself, or as the previous of another one, as when code logs an exception and
+  throws it on. With `previous`, it is also a throwable which has a captured one
+  in its `getPrevious()` chain, as when Flow's Doctrine `Query` logs the driver
+  exception and throws a new one wrapping it. A wrapper can add information of
+  its own, which `previous` then drops.
+
+All three default to the previous behavior. The SDK captures an uncaught
+exception before it passes it on to Flow, so with its listener registered,
+`deduplicateThrowables` keeps the event of the SDK and skips the one of Flow:
+use it together with `captureUncaughtExceptions: false`.
+
+The setting `integrations` cannot be set in `sdkOptions`, as this package
+manages it.
+
 ## Exception dump files
 
 By default, a throwable reported to Sentry leaves no dump file in
