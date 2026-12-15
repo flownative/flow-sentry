@@ -200,6 +200,87 @@ No type is redacted by default. Only objects are covered: a plain string
 argument is still shown, and so is the string or JSON form of an object of
 another type which holds a redacted one (`__string`, `__json`).
 
+## Scrubbing events
+
+Scrubbers remove or redact data from events before they are sent: from error
+events, transactions and check-ins, whether this package or the Sentry SDK
+captured them. Each scrubber is registered under a stable identifier:
+
+```yaml
+Flownative:
+  Sentry:
+    scrubbers:
+      'Acme.Request':
+        className: 'Flownative\Sentry\Scrubbing\RequestScrubber'
+        position: 100
+        options:
+          queryParamAllowlist: ['search']
+      'Acme.Patterns':
+        className: 'Flownative\Sentry\Scrubbing\ValuePatternScrubber'
+        position: 200
+        options:
+          patterns: ['url-credentials', 'email', 'ipv4', 'ipv6']
+```
+
+`position` takes a number, `'start'`, `'end'`, `'before <id>'` or
+`'after <id>'`, as with Flow's `PositionalArraySorter`. Give scrubbers numeric
+positions when their order matters. An inherited entry is disabled with
+`'Acme.Request': ~`.
+
+An event passes these steps in this order:
+
+1. the `capture` excludes,
+2. `redaction.types`,
+3. the scrubbers, by position.
+
+`redaction.types` recognizes an object by its type while the object is turned
+into data, and keeps its class and shape. A scrubber only sees the result: it
+can match patterns in text or remove whole parts of an event, but it cannot
+tell the type of a value which is text by then.
+
+A scrubber can return `null` to discard an event. Like an excluded throwable, a
+discarded one counts as handled and writes no dump file. If a scrubber throws,
+the event is discarded as well, and an event built from scratch is sent in its
+place. It names the scrubber, the class of its exception, the class and integer
+code of the original exception and the ID of the discarded event, so a failing
+scrubber shows up in Sentry without letting anything of the event out.
+
+The scrubbers are checked and created when the client is set up while Flow
+boots. An unknown class, an option a scrubber rejects or a position which cannot
+be resolved throws an `InvalidConfigurationException` then, and Flow does not
+boot, neither for requests nor for `./flow` commands, until the configuration is
+fixed. This is deliberate, as is the same check of `sdkOptions`: the alternative
+would be sending events which the configuration says must be scrubbed first.
+
+These scrubbers come with the package, all in `Flownative\Sentry\Scrubbing`:
+
+- `RequestScrubber` keeps method, URL, query string and headers of the request,
+  and drops body, cookies and environment. It keeps a query parameter only if
+  `queryParamAllowlist` lists it, and a header only if `headerAllowlist` does;
+  fragments are removed. URLs in breadcrumbs are filtered the same way.
+- `ValuePatternScrubber` replaces what the patterns `url-credentials`, `email`,
+  `ipv4`, `ipv6`, `iban` and `phone` match in messages, exception values,
+  breadcrumbs, extra data, contexts, tags, fingerprints, the request, transaction
+  names, spans and check-in slugs. It replaces the values of sensitive keys as a
+  whole, and objects by their class name. The user and the arguments in stack
+  frames are left as they are. `phone` matches some invoice and serial numbers
+  too, so enable it deliberately.
+- `FrameVarsScrubber` removes the arguments, absolute paths and source context
+  from stack frames. This includes the class and shape `redaction.types` keeps
+  for an argument: with this scrubber, arguments do not reach Sentry in any form.
+- `SpanDataScrubber` replaces the values of span data with `[Filtered]`, keeps
+  their keys, and removes the query strings of URLs in transaction names, span
+  descriptions and span tags.
+
+A scrubber of your own implements `Flownative\Sentry\Scrubbing\EventScrubberInterface`,
+whose comment states the contract. It is created with `new` and its `options`
+array, once, and then scrubs every event of the process, so it keeps no state
+between events. The hint passed along can hold the original throwable: copy
+nothing from it into the event.
+
+Sentry logs and metrics do not pass the `before_send*` callbacks, so the
+scrubbers do not apply to them. Neither do they apply to dump files.
+
 ## Additional Data
 
 Exceptions declared in an application can optionally implement

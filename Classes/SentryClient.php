@@ -19,6 +19,8 @@ use Flownative\Sentry\Context\UserContextServiceInterface;
 use Flownative\Sentry\Context\WithExtraDataInterface;
 use Flownative\Sentry\Exception\InvalidConfigurationException;
 use Flownative\Sentry\Log\CaptureResult;
+use Flownative\Sentry\Scrubbing\ScrubberChain;
+use Flownative\Sentry\Scrubbing\ScrubberChainFactory;
 use Neos\Flow\Annotations as Flow;
 use Neos\Flow\Core\Bootstrap;
 use Neos\Flow\Error\WithReferenceCodeInterface;
@@ -80,6 +82,7 @@ class SentryClient
     protected array $sdkOptions = [];
     protected array $redactedTypes = [];
     protected ?RepresentationSerializer $representationSerializer = null;
+    protected ?ScrubberChainFactory $scrubberChainFactory = null;
     protected ?StacktraceBuilder $stacktraceBuilder = null;
     private bool $eventPassedFilters = false;
 
@@ -146,6 +149,7 @@ class SentryClient
         }
         $this->sdkOptions = $this->validateSdkOptions($settings['sdkOptions'] ?? []);
         $this->redactedTypes = array_keys(array_filter($settings['redaction']['types'] ?? []));
+        $this->scrubberChainFactory = new ScrubberChainFactory($settings['scrubbers'] ?? []);
     }
 
     public function initializeObject(): void
@@ -177,6 +181,9 @@ class SentryClient
             $inAppExclude = array_unique(array_merge($inAppExclude, (array)$this->sdkOptions['in_app_exclude']));
         }
 
+        $scrubberChain = $this->scrubberChainFactory?->getChain() ?? new ScrubberChain([]);
+        $redactAndScrub = fn (Event $event, ?EventHint $hint): ?Event => $scrubberChain->process($this->representationSerializer->redactEvent($event), $hint);
+
         \Sentry\init([
             'dsn' => $this->dsn,
             'environment' => $this->environment,
@@ -187,16 +194,19 @@ class SentryClient
             'in_app_exclude' => $inAppExclude,
             'attach_stacktrace' => true,
             'error_types' => $this->errorLevel,
-            'before_send' => function (Event $event, ?EventHint $hint): ?Event {
+            'before_send' => function (Event $event, ?EventHint $hint) use ($redactAndScrub): ?Event {
                 $hasThrowableAndShouldSkip = $hint?->exception && $this->shouldExcludeException($hint->exception);
                 if ($hasThrowableAndShouldSkip) {
                     return null;
                 }
-                $this->eventPassedFilters = true;
+                $event = $redactAndScrub($event, $hint);
+                // An event a scrubber discards counts as filtered, not as undelivered
+                $this->eventPassedFilters = $event !== null;
 
-                return $this->representationSerializer->redactEvent($event);
+                return $event;
             },
-            'before_send_transaction' => fn (Event $event): Event => $this->representationSerializer->redactEvent($event),
+            'before_send_transaction' => $redactAndScrub,
+            'before_send_check_in' => $redactAndScrub,
         ] + $this->sdkOptions);
 
         $client = SentrySdk::getCurrentHub()->getClient();
@@ -317,12 +327,13 @@ class SentryClient
 
         $event = Event::createEvent();
         $this->addThrowableToEvent($throwable, $event);
+        $eventHint = EventHint::fromArray(['exception' => $throwable]);
 
         $sentryEventId = null;
         $this->eventPassedFilters = false;
-        SentrySdk::getCurrentHub()->withScope(function (Scope $scope) use ($event, $extraData, $tags, &$sentryEventId): void {
+        SentrySdk::getCurrentHub()->withScope(function (Scope $scope) use ($event, $eventHint, $extraData, $tags, &$sentryEventId): void {
             $this->applyCaptureScope($scope, $extraData, $tags);
-            $sentryEventId = SentrySdk::getCurrentHub()->captureEvent($event);
+            $sentryEventId = SentrySdk::getCurrentHub()->captureEvent($event, $eventHint);
         });
 
         // Without an ID, an event the SDK did not filter or sample away was not delivered.
