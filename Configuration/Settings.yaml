@@ -20,6 +20,15 @@ Flownative:
     redaction:
       types: {}
 
+    # Scrubbers remove or redact data from error events, transactions and
+    # check-ins, after the capture excludes and after redaction.types. Entries
+    # are keyed by a stable identifier and take className, an optional position
+    # ('start', 'end', a number, 'before <id>', 'after <id>') and optional
+    # options for the scrubber's constructor. Set an inherited entry to ~ to
+    # disable it. A wrong entry stops Flow from booting. Bundled scrubbers are
+    # in Flownative\Sentry\Scrubbing.
+    scrubbers: {}
+
     capture:
       excludeExceptionTypes:
         'Neos\Flow\Mvc\Controller\Exception\InvalidControllerException': true
