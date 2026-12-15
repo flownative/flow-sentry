@@ -7,6 +7,28 @@ Flownative:
     tracesSampleRate: 0
     errorLevel: null
 
+    # Attach a sha1 hash of the session ID as flow_session_sha1 tag. The hash is
+    # a stable pseudonymous identifier; disable it for data minimization.
+    attachSessionTag: true
+
+    # Attach PHP process information (inode, PID, UID, GID, user) to events of
+    # captured throwables.
+    attachProcessInfo: true
+
+    # Send the arguments of stack frames. They can hold any application data,
+    # such as form contents or domain objects. false removes them from every
+    # event, including those the SDK captures itself.
+    captureStacktraceVariables: true
+
+    # Which user information events carry:
+    # 'service'  – what the UserContextService returns (default)
+    # 'username' – only the username
+    # 'sha1'     – only a sha1 hash of the username
+    # 'none'     – no user information
+    # 'username', 'sha1' and 'none' apply to every event, including those the
+    # SDK captures itself.
+    userContext: 'service'
+
     # Additional Sentry SDK client options passed to \Sentry\init(). Options set
     # explicitly by this package (dsn, environment, release, sample rates, error
     # level, exception excludes) always take precedence. The before_send*

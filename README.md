@@ -159,6 +159,43 @@ Reserved options are:
 - `integrations`
 - `default_integrations`
 
+## Data minimization
+
+These settings limit what events carry:
+
+```yaml
+Flownative:
+  Sentry:
+    attachSessionTag: false
+    attachProcessInfo: false
+    captureStacktraceVariables: false
+    userContext: 'sha1'
+```
+
+- `attachSessionTag: false` leaves out the `flow_session_sha1` tag, a stable
+  pseudonymous identifier of the session.
+- `attachProcessInfo: false` leaves out the PHP process inode, PID, UID, GID and
+  user, which are otherwise added to the extra data of a captured throwable.
+- `captureStacktraceVariables: false` removes the arguments from every stack
+  frame. File paths, line numbers and source context stay.
+- `userContext` decides which user information events carry: `service`, the
+  default, sends what the `UserContextService` returns; `username` only the
+  username, `sha1` only a sha1 hash of it, and `none` no user information.
+
+All defaults keep the previous behavior. `captureStacktraceVariables: false` and
+the `userContext` modes other than `service` apply to every event which is sent,
+including those of the SDK's own listeners and of direct SDK calls, and to
+transactions. The username is the one of the Flow account for events captured
+through this package, and the one in the scope for others; an event without a
+username carries no user. The scope itself is not changed.
+
+Sentry logs and metrics do not pass these settings. They carry the user of the
+scope as attributes; this package puts a user into the scope only while it
+captures an event, so they carry one only if the application sets it there.
+
+`captureStacktraceVariables: false` also covers the class and shape
+`redaction.types` keeps for an argument.
+
 ## Redacting values
 
 Stack frames show objects through `__toString()` and `jsonSerialize()`, so value

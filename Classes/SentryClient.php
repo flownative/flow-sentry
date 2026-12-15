@@ -42,6 +42,7 @@ use Sentry\Severity;
 use Sentry\Stacktrace;
 use Sentry\StacktraceBuilder;
 use Sentry\State\Scope;
+use Sentry\UserDataBag;
 use Throwable;
 
 /**
@@ -81,6 +82,10 @@ class SentryClient
     protected array $redactedTypes = [];
     protected ?RepresentationSerializer $representationSerializer = null;
     protected ?StacktraceBuilder $stacktraceBuilder = null;
+    protected bool $attachSessionTag = true;
+    protected bool $attachProcessInfo = true;
+    protected bool $captureStacktraceVariables = true;
+    protected string $userContextMode = 'service';
     private bool $eventPassedFilters = false;
 
     /**
@@ -146,6 +151,16 @@ class SentryClient
         }
         $this->sdkOptions = $this->validateSdkOptions($settings['sdkOptions'] ?? []);
         $this->redactedTypes = array_keys(array_filter($settings['redaction']['types'] ?? []));
+        $this->attachSessionTag = (bool)($settings['attachSessionTag'] ?? true);
+        $this->attachProcessInfo = (bool)($settings['attachProcessInfo'] ?? true);
+        $this->captureStacktraceVariables = (bool)($settings['captureStacktraceVariables'] ?? true);
+        $this->userContextMode = $settings['userContext'] ?? 'service';
+        if (!in_array($this->userContextMode, ['service', 'username', 'sha1', 'none'], true)) {
+            throw new InvalidConfigurationException(
+                sprintf('Flownative.Sentry.userContext must be one of "service", "username", "sha1" or "none", got "%s"', $this->userContextMode),
+                1755264003
+            );
+        }
     }
 
     public function initializeObject(): void
@@ -194,9 +209,9 @@ class SentryClient
                 }
                 $this->eventPassedFilters = true;
 
-                return $this->representationSerializer->redactEvent($event);
+                return $this->minimizeEvent($this->representationSerializer->redactEvent($event));
             },
-            'before_send_transaction' => fn (Event $event): Event => $this->representationSerializer->redactEvent($event),
+            'before_send_transaction' => fn (Event $event): Event => $this->minimizeEvent($this->representationSerializer->redactEvent($event)),
         ] + $this->sdkOptions);
 
         $client = SentrySdk::getCurrentHub()->getClient();
@@ -307,11 +322,13 @@ class SentryClient
             $extraData = Arrays::arrayMergeRecursiveOverrule($extraData, $throwable->getExtraData());
         }
 
-        $extraData['PHP Process Inode'] = getmyinode();
-        $extraData['PHP Process PID'] = getmypid();
-        $extraData['PHP Process UID'] = getmyuid();
-        $extraData['PHP Process GID'] = getmygid();
-        $extraData['PHP Process User'] = get_current_user();
+        if ($this->attachProcessInfo) {
+            $extraData['PHP Process Inode'] = getmyinode();
+            $extraData['PHP Process PID'] = getmypid();
+            $extraData['PHP Process UID'] = getmyuid();
+            $extraData['PHP Process GID'] = getmygid();
+            $extraData['PHP Process User'] = get_current_user();
+        }
 
         $tags['exception_code'] = (string)$throwable->getCode();
 
@@ -451,13 +468,6 @@ class SentryClient
      */
     private function applyCaptureScope(Scope $scope, array $extraData, array $tags): void
     {
-        $securityContext = Bootstrap::$staticObjectManager->get(SecurityContext::class);
-        if ($securityContext instanceof SecurityContext && $securityContext->isInitialized()) {
-            $userContext = $this->userContextService->getUserContext($securityContext);
-        } else {
-            $userContext = new UserContext();
-        }
-
         foreach ($extraData as $extraDataKey => $extraDataValue) {
             $scope->setExtra($extraDataKey, $extraDataValue);
         }
@@ -465,12 +475,57 @@ class SentryClient
             $scope->setTag($tagKey, $tagValue);
         }
 
-        $currentSession = $this->sessionManager?->getCurrentSession();
+        $currentSession = $this->attachSessionTag ? $this->sessionManager?->getCurrentSession() : null;
         if ($currentSession instanceof Session && $currentSession->isStarted()) {
             $scope->setTag('flow_session_sha1', sha1($currentSession->getId()));
         }
 
-        $scope->setUser($userContext->toArray());
+        if ($this->userContextMode === 'none') {
+            $scope->removeUser();
+            return;
+        }
+
+        $securityContext = Bootstrap::$staticObjectManager->get(SecurityContext::class);
+        if ($securityContext instanceof SecurityContext && $securityContext->isInitialized()) {
+            $userContext = $this->userContextService->getUserContext($securityContext);
+        } else {
+            $userContext = new UserContext();
+        }
+
+        if ($this->userContextMode === 'service') {
+            $scope->setUser($userContext->toArray());
+            return;
+        }
+        // Scope::setUser() merges into an inherited user; hashing happens once, in minimizeEvent()
+        $scope->removeUser();
+        $scope->setUser(['username' => (string)$userContext->getUsername()]);
+    }
+
+    /**
+     * Applied to every outgoing event, as the SDK's listeners and direct SDK
+     * captures bypass captureThrowable() and captureMessage().
+     */
+    private function minimizeEvent(Event $event): Event
+    {
+        if ($this->userContextMode !== 'service') {
+            // The event shares its user object with the scope, so it is replaced, not changed
+            $username = (string)$event->getUser()?->getUsername();
+            $event->setUser($this->userContextMode === 'none' || $username === ''
+                ? null
+                : new UserDataBag(null, null, null, $this->userContextMode === 'sha1' ? sha1($username) : $username));
+        }
+        if (!$this->captureStacktraceVariables) {
+            $stacktraces = [$event->getStacktrace()];
+            foreach ($event->getExceptions() as $exceptionDataBag) {
+                $stacktraces[] = $exceptionDataBag->getStacktrace();
+            }
+            foreach ($stacktraces as $stacktrace) {
+                foreach ($stacktrace?->getFrames() ?? [] as $frame) {
+                    $frame->setVars([]);
+                }
+            }
+        }
+        return $event;
     }
 
     private function renderCleanPathAndFilename(string $rawPathAndFilename): string
@@ -501,7 +556,7 @@ class SentryClient
             $stacktrace = $this->stacktraceBuilder->buildFromException($throwable);
         } else {
             $stacktrace = $this->stacktraceBuilder->buildFromBacktrace(
-                debug_backtrace(0),
+                debug_backtrace($this->captureStacktraceVariables ? 0 : DEBUG_BACKTRACE_IGNORE_ARGS),
                 __FILE__,
                 __LINE__ - 3
             );
@@ -516,7 +571,7 @@ class SentryClient
                 $frame->getLine(),
                 $frame->getRawFunctionName(),
                 $frame->getAbsoluteFilePath(),
-                $frame->getVars(),
+                $this->captureStacktraceVariables ? $frame->getVars() : [],
                 !str_contains($classPathAndFilename, 'Packages/Framework/')
             );
         }
