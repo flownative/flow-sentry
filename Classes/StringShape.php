@@ -21,16 +21,24 @@ final class StringShape
 {
     private const MAX_CODE_POINTS = 10;
 
+    // In characters. A longer string is described without its normalization form.
+    private const MAX_LENGTH_TO_CHECK_FORM = 1000;
+
     public static function of(string $value): string
     {
         if (!mb_check_encoding($value, 'UTF-8')) {
             return sprintf('%d bytes, not valid UTF-8', strlen($value));
         }
 
-        $shape = sprintf('%d characters, %d bytes, UTF-8', mb_strlen($value), strlen($value));
+        $length = mb_strlen($value, 'UTF-8');
+        $shape = sprintf('%d characters, %d bytes, UTF-8', $length, strlen($value));
         // Normalizer comes with ext-intl, which this package does not require.
         if (class_exists(\Normalizer::class)) {
-            $shape .= \Normalizer::isNormalized($value) ? ', NFC' : ', not NFC';
+            $shape .= match (true) {
+                $length > self::MAX_LENGTH_TO_CHECK_FORM => ', NFC not checked',
+                \Normalizer::isNormalized($value) => ', NFC',
+                default => ', not NFC',
+            };
         }
         $unusual = self::unusualCodePoints($value);
 
